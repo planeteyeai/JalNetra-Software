@@ -687,18 +687,24 @@ def _get_cached_kml(kml_id: str) -> Optional[bytes]:
 def _store_smoothed_kml(
     kml_bytes: bytes,
     *,
+    color_sigma: float = 1.8,
+    edge_sigma: float = 3.0,
     opacity: float = 0.70,
     saturation: float = 1.6,
     brightness: float = 1.05,
+    clip_to_mask: bool = False,
 ) -> str:
     """Pixel-smooth GroundOverlay PNGs (kml_pixel_smoother) and cache the KML."""
     kml_id = uuid.uuid4().hex
     try:
         payload = smooth_kml_bytes(
             kml_bytes,
+            color_sigma=color_sigma,
+            edge_sigma=edge_sigma,
             opacity=opacity,
             saturation=saturation,
             brightness=brightness,
+            clip_to_mask=clip_to_mask,
         )
     except Exception:
         payload = kml_bytes
@@ -804,8 +810,18 @@ def _silt_volume_response(request: Request, result: Dict[str, Any]) -> Dict[str,
 
 def _water_depth_response(request: Request, result: Dict[str, Any]) -> Dict[str, Any]:
     """Attach live-water (blue) and depth KML download URLs."""
-    water_id = _store_smoothed_kml(result.pop("water_kml_bytes"))
-    depth_id = _store_smoothed_kml(result.pop("depth_kml_bytes"))
+    water_id = _store_smoothed_kml(
+        result.pop("water_kml_bytes"),
+        color_sigma=1.2,
+        edge_sigma=0.8,
+        clip_to_mask=True,
+    )
+    depth_id = _store_smoothed_kml(
+        result.pop("depth_kml_bytes"),
+        color_sigma=1.2,
+        edge_sigma=0.8,
+        clip_to_mask=True,
+    )
     live_water = dict(result.get("live_water") or {})
     live_water.update(
         {

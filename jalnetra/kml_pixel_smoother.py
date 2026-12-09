@@ -271,11 +271,15 @@ def smooth_rgba_png(
     saturation: float = 1.6,
     brightness: float = 1.05,
     upscale: int = 3,
+    clip_to_mask: bool = False,
 ) -> bytes:
     """
     Coverage-aware smooth of an existing classification overlay PNG
     (JalNetra GroundOverlay thumbnails). Softens hard pixel edges without
     bleeding colour into transparent background.
+
+    When clip_to_mask=True, smoothing is strictly confined to the original
+    non-transparent pixels so narrow features (e.g. rivers) never look wider.
     """
     img = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
     arr = np.asarray(img).astype(np.float32)
@@ -301,8 +305,6 @@ def smooth_rgba_png(
                 0.0,
             )
 
-    edge_weight = gaussian_filter(cov, edge_sigma)
-
     r = smooth_rgb[..., 0] / 255.0
     g = smooth_rgb[..., 1] / 255.0
     b = smooth_rgb[..., 2] / 255.0
@@ -314,23 +316,59 @@ def smooth_rgba_png(
         rgb_boosted = _hsv_to_rgb(hsv)
         r, g, b = rgb_boosted[..., 0], rgb_boosted[..., 1], rgb_boosted[..., 2]
 
-    out = np.dstack([
-        np.clip(r * 255.0, 0, 255),
-        np.clip(g * 255.0, 0, 255),
-        np.clip(b * 255.0, 0, 255),
-        np.clip(edge_weight, 0, 1) * opacity * 255.0,
-    ]).astype(np.uint8)
-
-    out_img = Image.fromarray(out, mode="RGBA")
+    h, w = cov.shape
     while upscale and upscale > 1 and (
-        out_img.width * out_img.height * upscale * upscale > MAX_SMOOTHED_PIXELS
+        w * h * upscale * upscale > MAX_SMOOTHED_PIXELS
     ):
         upscale -= 1
-    if upscale and upscale != 1:
-        out_img = out_img.resize(
-            (out_img.width * upscale, out_img.height * upscale),
-            Image.LANCZOS,
+
+    if clip_to_mask:
+        rgb_u8 = np.dstack([
+            np.clip(r * 255.0, 0, 255),
+            np.clip(g * 255.0, 0, 255),
+            np.clip(b * 255.0, 0, 255),
+        ]).astype(np.uint8)
+        rgb_img = Image.fromarray(rgb_u8, mode="RGB")
+        if upscale and upscale != 1:
+            rgb_img = rgb_img.resize(
+                (w * upscale, h * upscale),
+                Image.LANCZOS,
+            )
+            cov_up = np.repeat(np.repeat(cov, upscale, axis=0), upscale, axis=1)
+        else:
+            cov_up = cov
+
+        if edge_sigma > 0.0:
+            scale_factor = upscale if (upscale and upscale > 1) else 1
+            sigma_up = min(float(edge_sigma), 0.6) * scale_factor
+            blurred_cov = gaussian_filter(cov_up, sigma_up)
+            # Smoothstep centred at 0.5 rounds sharp 90-degree square corners
+            # and stair-steps into smooth curves without widening the footprint.
+            t = np.clip((blurred_cov - 0.30) / (0.70 - 0.30), 0.0, 1.0)
+            edge_up = t * t * (3.0 - 2.0 * t)
+        else:
+            edge_up = cov_up
+
+        rgb_up = np.asarray(rgb_img).copy()
+        rgb_up[edge_up <= 0.0] = 0
+        alpha_up = (np.clip(edge_up, 0, 1) * opacity * 255.0).astype(np.uint8)
+        out_img = Image.fromarray(
+            np.dstack([rgb_up, alpha_up]), mode="RGBA"
         )
+    else:
+        edge_weight = gaussian_filter(cov, edge_sigma)
+        out = np.dstack([
+            np.clip(r * 255.0, 0, 255),
+            np.clip(g * 255.0, 0, 255),
+            np.clip(b * 255.0, 0, 255),
+            np.clip(edge_weight, 0, 1) * opacity * 255.0,
+        ]).astype(np.uint8)
+        out_img = Image.fromarray(out, mode="RGBA")
+        if upscale and upscale != 1:
+            out_img = out_img.resize(
+                (out_img.width * upscale, out_img.height * upscale),
+                Image.LANCZOS,
+            )
     buf = io.BytesIO()
     out_img.save(buf, format="PNG")
     return buf.getvalue()
@@ -351,6 +389,7 @@ def smooth_kml_bytes(
     saturation: float = 1.6,
     brightness: float = 1.05,
     upscale: int = 3,
+    clip_to_mask: bool = False,
 ) -> bytes:
     """
     Post-process a JalNetra GroundOverlay KML: smooth every embedded PNG and
@@ -378,6 +417,7 @@ def smooth_kml_bytes(
                 saturation=saturation,
                 brightness=brightness,
                 upscale=upscale,
+                clip_to_mask=clip_to_mask,
             )
             return prefix + base64.b64encode(smoothed).decode("ascii")
         except Exception:
