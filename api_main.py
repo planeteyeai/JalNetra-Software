@@ -58,6 +58,13 @@ from jalnetra.bank_erosion_service import (
 )
 from jalnetra.bod_cod_service import analyze_main_bod_cod, analyze_streams_bod_cod
 from jalnetra.drainage_service import DrainageError, analyze_drainage
+from jalnetra.evapotranspiration_service import (
+    MAX_UPLOAD_BYTES as ET_MAX_UPLOAD_BYTES,
+    EvapotranspirationSourceError,
+    NoWaterSamplesError,
+    analyze_evapotranspiration,
+    build_evapotranspiration_excel,
+)
 from jalnetra.fabdem_raw_service import download_fabdem_dtm_raw_from_kml
 from jalnetra.fabdem_service import download_fabdem_dtm_from_kml
 from jalnetra.fishing_point_service import (
@@ -254,6 +261,7 @@ async def root() -> Dict[str, Any]:
             "POST /api/silt-classification, POST /api/silt-volume, "
             "POST /api/foam, POST /api/fishing-point, POST /api/fabdem-dtm, "
             "POST /api/fabdem-dtm-raw, "
+            "POST /api/evapotranspiration, "
             "POST /api/all (one KML -> every API)"
         ),
         "ngrok_free_tier": (
@@ -1103,6 +1111,83 @@ async def download_salinity_kml(kml_id: str) -> Response:
         content=kml_bytes,
         media_type="application/vnd.google-earth.kml+xml",
         headers={"Content-Disposition": 'attachment; filename="relative_salinity.kml"'},
+    )
+
+
+_ET_RESULTS_KML_FILENAME = "evapotranspiration_results.kml"
+_ET_RESULTS_EXCEL_FILENAME = "evapotranspiration_results.xlsx"
+_XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+@app.post("/api/evapotranspiration")
+async def evapotranspiration(
+    request: Request,
+    kml: UploadFile = File(..., description="KML or KMZ polygon boundary"),
+) -> Dict[str, Any]:
+    """Return modelled hourly and daily ET0 and water ET over 10 days, plus KML and Excel downloads."""
+    _require_earth_engine()
+
+    kml_bytes = await kml.read(ET_MAX_UPLOAD_BYTES + 1)
+    if not kml_bytes:
+        raise HTTPException(status_code=400, detail="KML or KMZ file is empty.")
+    if len(kml_bytes) > ET_MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="KML or KMZ file exceeds 10 MiB.")
+
+    try:
+        result = await asyncio.to_thread(analyze_evapotranspiration, kml_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except NoWaterSamplesError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except EvapotranspirationSourceError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    excel_bytes = await asyncio.to_thread(build_evapotranspiration_excel, result["hourly"], result["daily"])
+    kml_id = await asyncio.to_thread(_store_raw_kml, result.pop("kml_bytes"))
+    excel_id = uuid.uuid4().hex
+    _EXCEL_CACHE[excel_id] = excel_bytes
+    result["kml_id"] = kml_id
+    result["kml_download_url"] = _public_url(request, f"/api/evapotranspiration/kml/{kml_id}")
+    result["kml_filename"] = _ET_RESULTS_KML_FILENAME
+    result["excel_id"] = excel_id
+    result["excel_download_url"] = _public_url(request, f"/api/evapotranspiration/excel/{excel_id}")
+    result["excel_filename"] = _ET_RESULTS_EXCEL_FILENAME
+    return result
+
+
+@app.get("/api/evapotranspiration/kml/{kml_id}", response_class=Response)
+async def download_evapotranspiration_kml(kml_id: str) -> Response:
+    """Download the KML showing the computed ET0 and water ET at each water sample."""
+    kml_bytes = await asyncio.to_thread(_get_cached_kml, kml_id)
+    if kml_bytes is None:
+        raise HTTPException(
+            status_code=404,
+            detail="KML not found or expired. Run POST /api/evapotranspiration again.",
+        )
+    return Response(
+        content=kml_bytes,
+        media_type="application/vnd.google-earth.kml+xml",
+        headers={"Content-Disposition": f'attachment; filename="{_ET_RESULTS_KML_FILENAME}"'},
+    )
+
+
+@app.get(
+    "/api/evapotranspiration/excel/{excel_id}",
+    response_class=Response,
+    responses={200: {"content": {_XLSX_MEDIA_TYPE: {"schema": {"type": "string", "format": "binary"}}}}},
+)
+async def download_evapotranspiration_excel(excel_id: str) -> Response:
+    """Download the hourly and daily ET results as an Excel workbook."""
+    excel_bytes = _EXCEL_CACHE.get(excel_id)
+    if excel_bytes is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Excel file not found or expired. Run POST /api/evapotranspiration again.",
+        )
+    return Response(
+        content=excel_bytes,
+        media_type=_XLSX_MEDIA_TYPE,
+        headers={"Content-Disposition": f'attachment; filename="{_ET_RESULTS_EXCEL_FILENAME}"'},
     )
 
 
