@@ -332,13 +332,32 @@ def _add_et_pin(
 
 
 def build_evapotranspiration_excel(
-    hourly: list[dict[str, Any]], daily: list[dict[str, Any]]
+    hourly: list[dict[str, Any]], daily: list[dict[str, Any]], points: list[dict[str, Any]]
 ) -> bytes:
-    """Write the computed ET data using the reference workbook's two sheets."""
+    """Write hourly, daily, and monthly water-loss summaries to the workbook."""
     workbook = Workbook(write_only=True)
+    point_areas = {point["point"]: point["area"] for point in points}
+    monthly_totals: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in daily:
+        key = (row["point"], row["date"][:7])
+        item = monthly_totals.setdefault(key, {
+            "point": row["point"],
+            "area": point_areas.get(row["point"]),
+            "month": row["date"][:7],
+            "days": 0,
+            "ET0_mm": 0.0,
+            "water_loss_mm": 0.0,
+        })
+        if row["ET0_mm_day"] is not None:
+            item["days"] += 1
+            item["ET0_mm"] += row["ET0_mm_day"]
+            item["water_loss_mm"] += row["water_ET_mm_day"] or 0.0
+
     sheets = (
         ("Hourly_MODELLED", ("point", "datetime_local", "ET0_mm", "water_ET_mm", "type"), hourly),
         ("Daily_MODELLED", ("point", "date", "ET0_mm_day", "water_ET_mm_day"), daily),
+        ("Monthly_Water_Loss", ("point", "area", "month", "days", "ET0_mm", "water_loss_mm"),
+         list(monthly_totals.values())),
     )
     header_font = Font(bold=True)
     header_alignment = Alignment(horizontal="center")

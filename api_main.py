@@ -1142,7 +1142,9 @@ async def evapotranspiration(
     except EvapotranspirationSourceError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    excel_bytes = await asyncio.to_thread(build_evapotranspiration_excel, result["hourly"], result["daily"])
+    excel_bytes = await asyncio.to_thread(
+        build_evapotranspiration_excel, result["hourly"], result["daily"], result["points"]
+    )
     kml_id = await asyncio.to_thread(_store_raw_kml, result.pop("kml_bytes"))
     excel_id = uuid.uuid4().hex
     _EXCEL_CACHE[excel_id] = excel_bytes
@@ -1177,7 +1179,7 @@ async def download_evapotranspiration_kml(kml_id: str) -> Response:
     responses={200: {"content": {_XLSX_MEDIA_TYPE: {"schema": {"type": "string", "format": "binary"}}}}},
 )
 async def download_evapotranspiration_excel(excel_id: str) -> Response:
-    """Download the hourly and daily ET results as an Excel workbook."""
+    """Download hourly, daily, and monthly water-loss ET results as an Excel workbook."""
     excel_bytes = _EXCEL_CACHE.get(excel_id)
     if excel_bytes is None:
         raise HTTPException(
