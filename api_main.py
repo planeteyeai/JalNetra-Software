@@ -1143,7 +1143,7 @@ async def evapotranspiration(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     excel_bytes = await asyncio.to_thread(
-        build_evapotranspiration_excel, result["hourly"], result["daily"], result["points"]
+        build_evapotranspiration_excel, result["hourly"], result["daily"], result["monthly"]
     )
     kml_id = await asyncio.to_thread(_store_raw_kml, result.pop("kml_bytes"))
     excel_id = uuid.uuid4().hex

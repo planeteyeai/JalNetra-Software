@@ -23,6 +23,7 @@ from shapely.prepared import prep
 from .scene_dates import S2_COLLECTION, recent_window
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 ET0_VARIABLE = "et0_fao_evapotranspiration"
 WATER_ET_FACTOR = 1.05
 PAST_DAYS = 7
@@ -257,6 +258,109 @@ def _average_rows(series: list[list[dict[str, Any]]], et0_key: str, water_et_key
     return averages
 
 
+def _monthly_water_loss(polygons: list[tuple[str, Polygon]]) -> list[dict[str, Any]]:
+    """Calculate whole-ROI monthly ET and water-loss volume for the current year."""
+    today = datetime.now(timezone.utc).date()
+    year = today.year
+    first_day = datetime(year, 1, 1).date()
+    year_end = datetime(year, 12, 31).date()
+    last_archive_day = min(today - timedelta(days=6), year_end)
+    coordinates = list(polygons[0][1].exterior.coords)
+    lon = fmean(point[0] for point in coordinates)
+    lat = fmean(point[1] for point in coordinates)
+    daily_et: dict[str, float] = {}
+
+    def fetch_daily(url: str, params: dict[str, Any]) -> None:
+        try:
+            response = requests.get(url, params=params, timeout=(10, 120))
+            response.raise_for_status()
+            daily = response.json()["daily"]
+            for day, value in zip(daily["time"], daily[ET0_VARIABLE]):
+                if value is not None:
+                    daily_et[day] = float(value)
+        except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
+            raise EvapotranspirationSourceError("Could not retrieve monthly ET0 from Open-Meteo.") from exc
+
+    if last_archive_day >= first_day:
+        fetch_daily(OPEN_METEO_ARCHIVE_URL, {
+            "latitude": lat, "longitude": lon, "daily": ET0_VARIABLE,
+            "start_date": first_day.isoformat(), "end_date": last_archive_day.isoformat(),
+            "timezone": "auto",
+        })
+    if today - timedelta(days=7) <= year_end:
+        forecast_days = max(1, min(16, (year_end - today).days + 1))
+        fetch_daily(OPEN_METEO_URL, {
+            "latitude": lat, "longitude": lon, "daily": ET0_VARIABLE,
+            "past_days": 7, "forecast_days": forecast_days, "timezone": "auto",
+        })
+
+    rings = [
+        [list(polygon.exterior.coords), *(list(hole.coords) for hole in polygon.interiors)]
+        for _, polygon in polygons
+    ]
+    aoi = ee.Geometry.MultiPolygon(rings, geodesic=False)
+    try:
+        total_area = aoi.area(1).getInfo()
+        areas: list[float | None] = []
+        months: list[tuple[datetime, datetime]] = []
+        for month_number in range(1, today.month + 1):
+            start = datetime(year, month_number, 1).date()
+            end = datetime(year + (month_number == 12), month_number % 12 + 1, 1).date()
+            collection = (ee.ImageCollection(S2_COLLECTION).filterBounds(aoi)
+                          .filterDate(start.isoformat(), end.isoformat()))
+            area = None
+            if collection.limit(1).size().getInfo():
+                def mask_clouds(image: Any) -> Any:
+                    scl = image.select("SCL")
+                    clear = scl.neq(3).And(scl.neq(8)).And(scl.neq(9)).And(scl.neq(10))
+                    return image.updateMask(clear)
+
+                median = collection.map(mask_clouds).median()
+                water = median.normalizedDifference(["B3", "B8"]).gt(0)
+                image = (ee.Image.pixelArea().updateMask(water).rename("water")
+                         .addBands(ee.Image.pixelArea().updateMask(median.select("B3").mask())
+                                   .rename("valid")))
+                values = image.reduceRegion(
+                    reducer=ee.Reducer.sum(), geometry=aoi, scale=WATER_MASK_SCALE_M,
+                    maxPixels=1e9,
+                ).getInfo()
+                valid = values.get("valid") or 0
+                if valid >= 0.8 * total_area:
+                    area = values.get("water") or 0.0
+            areas.append(area)
+            months.append((datetime(year, month_number, 1), datetime.combine(end, datetime.min.time())))
+    except ee.EEException as exc:
+        raise EvapotranspirationSourceError("Earth Engine could not calculate monthly water area.") from exc
+
+    known = [index for index, area in enumerate(areas) if area is not None]
+    if known:
+        for index, area in enumerate(areas):
+            if area is None:
+                nearest = min(known, key=lambda known_index: abs(known_index - index))
+                areas[index] = areas[nearest]
+
+    rows = []
+    for index, (start, end) in enumerate(months):
+        values = [value for day, value in daily_et.items()
+                  if start.date().isoformat() <= day < end.date().isoformat()]
+        et0 = sum(values)
+        water_et = et0 * WATER_ET_FACTOR
+        water_area = areas[index]
+        rows.append({
+            "month": start.strftime("%b-%Y"), "days": len(values),
+            "ET0_mm": round(et0, 3), "water_ET_mm": round(water_et, 3),
+            "water_area_km2": None if water_area is None else round(water_area / 1_000_000, 3),
+            "area_source": "Sentinel-2" if index in known else "ESTIMATED (cloud)",
+            "water_loss_m3": None if water_area is None else round(water_et / 1000 * water_area, 3),
+            "water_loss_MCM": None if water_area is None else round(water_et / 1000 * water_area / 1_000_000, 3),
+        })
+    total = {key: sum(row[key] or 0 for row in rows) for key in
+             ("days", "ET0_mm", "water_ET_mm", "water_loss_m3", "water_loss_MCM")}
+    rows.append({"month": "TOTAL", **{key: round(value, 3) if isinstance(value, float) else value
+                                       for key, value in total.items()}})
+    return rows
+
+
 def _kml_with_boundaries(polygons: list[tuple[str, Polygon]]) -> tuple[ET.Element, ET.Element]:
     kml = ET.Element("kml", {"xmlns": "http://www.opengis.net/kml/2.2"})
     document = ET.SubElement(kml, "Document")
@@ -332,32 +436,15 @@ def _add_et_pin(
 
 
 def build_evapotranspiration_excel(
-    hourly: list[dict[str, Any]], daily: list[dict[str, Any]], points: list[dict[str, Any]]
+    hourly: list[dict[str, Any]], daily: list[dict[str, Any]], monthly: list[dict[str, Any]]
 ) -> bytes:
-    """Write hourly, daily, and monthly water-loss summaries to the workbook."""
+    """Write hourly, daily, and whole-ROI monthly water-loss results to Excel."""
     workbook = Workbook(write_only=True)
-    point_areas = {point["point"]: point["area"] for point in points}
-    monthly_totals: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in daily:
-        key = (row["point"], row["date"][:7])
-        item = monthly_totals.setdefault(key, {
-            "point": row["point"],
-            "area": point_areas.get(row["point"]),
-            "month": row["date"][:7],
-            "days": 0,
-            "ET0_mm": 0.0,
-            "water_loss_mm": 0.0,
-        })
-        if row["ET0_mm_day"] is not None:
-            item["days"] += 1
-            item["ET0_mm"] += row["ET0_mm_day"]
-            item["water_loss_mm"] += row["water_ET_mm_day"] or 0.0
-
     sheets = (
         ("Hourly_MODELLED", ("point", "datetime_local", "ET0_mm", "water_ET_mm", "type"), hourly),
         ("Daily_MODELLED", ("point", "date", "ET0_mm_day", "water_ET_mm_day"), daily),
-        ("Monthly_Water_Loss", ("point", "area", "month", "days", "ET0_mm", "water_loss_mm"),
-         list(monthly_totals.values())),
+        ("Monthly_Water_Loss", ("month", "days", "ET0_mm", "water_ET_mm", "water_area_km2",
+                                "area_source", "water_loss_m3", "water_loss_MCM"), monthly),
     )
     header_font = Font(bold=True)
     header_alignment = Alignment(horizontal="center")
@@ -375,7 +462,7 @@ def build_evapotranspiration_excel(
 
         has_hourly_timestamps = "datetime_local" in columns
         for row in rows:
-            values = [row[column] for column in columns]
+            values = [row.get(column) for column in columns]
             if has_hourly_timestamps:
                 timestamp = WriteOnlyCell(sheet, value=datetime.fromisoformat(values[1]))
                 timestamp.number_format = "yyyy-mm-dd hh:mm:ss"
@@ -447,6 +534,8 @@ def analyze_evapotranspiration(upload: bytes) -> dict[str, Any]:
             "daily": _average_rows(daily_series, "ET0_mm_day", "water_ET_mm_day"),
         })
 
+    monthly = _monthly_water_loss(polygons)
+
     return {
         "data_type": "modelled",
         "source": "Open-Meteo FAO-56 reference evapotranspiration",
@@ -463,6 +552,7 @@ def analyze_evapotranspiration(upload: bytes) -> dict[str, Any]:
         "points": points,
         "hourly": hourly,
         "daily": daily,
+        "monthly": monthly,
         "area_average": area_average,
         "kml_bytes": ET.tostring(kml, encoding="utf-8", xml_declaration=True),
     }
